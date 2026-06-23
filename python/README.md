@@ -10,7 +10,6 @@ Currently, the library does not support all the features available in the NodeJS
 have been ported so far:
 
 - [ ] Add jobs to queues.
-
   - [x] Regular jobs.
   - [x] Delayed jobs.
   - [x] Job deduplication.
@@ -78,7 +77,31 @@ job = await queue.add('paint', {'color': 'white'}, {
 })
 ```
 
+### Redis Sentinel
 
+Connect through a Redis Sentinel cluster by passing `sentinels` and `name`
+(the master service name) in the connection options. All other standard
+connection options (`password`, `username`, `db`, …) apply to the
+master/slave client; sentinel-only credentials use `sentinel_password` /
+`sentinel_username` (or the camelCase aliases `sentinelPassword` /
+`sentinelUsername`).
+
+```python
+from bullmq import Queue
+
+queue = Queue('my-queue', {
+    'connection': {
+        'sentinels': [
+            {'host': 'sentinel-1', 'port': 26379},
+            {'host': 'sentinel-2', 'port': 26379},
+        ],
+        'name': 'mymaster',
+        'password': 'master-password',
+        'sentinel_password': 'sentinel-password',
+        # 'role': 'slave'   # default is 'master'
+    }
+})
+```
 
 ## Documentation
 

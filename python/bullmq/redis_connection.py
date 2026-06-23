@@ -1,4 +1,5 @@
 import redis.asyncio as redis
+from redis.asyncio.sentinel import Sentinel
 from typing import Optional, Union
 from redis.backoff import ExponentialBackoff
 from redis.asyncio.retry import Retry
@@ -85,8 +86,12 @@ class RedisConnection:
         retry = Retry(ExponentialBackoff(cap=20, base=1), 20)
         retry_errors = [BusyLoadingError, ConnectionError, TimeoutError]
 
+        self.sentinel: Optional[Sentinel] = None    
+
         if isinstance(redisOpts, redis.Redis):
             self.conn = redisOpts
+        elif isinstance(redisOpts, dict) and redisOpts.get('sentinels'):
+            self.conn = self._build_sentinel_client(redisOpts, retry, retry_errors)
         elif isinstance(redisOpts, dict):
             defaultOpts = {
                 "host": "localhost",
@@ -105,6 +110,88 @@ class RedisConnection:
 
         self.commands = {}
         self.loadCommands()
+
+    def _build_sentinel_client(
+        self,
+        opts: dict,
+        retry: Retry,
+        retry_errors: list,
+    ) -> redis.Redis:
+        """
+        Construct a Redis client backed by a Sentinel-managed connection pool.
+
+        Mirrors the ioredis sentinel option surface so the same options work
+        for both the JS and Python sides of BullMQ:
+
+        - ``sentinels``: list of sentinel nodes. Each entry may be a
+          ``(host, port)`` tuple or a ``{"host": ..., "port": ...}`` dict.
+        - ``name``: master service name (required by Redis Sentinel).
+        - ``role``: ``"master"`` (default) or ``"slave"``.
+        - ``sentinel_password`` / ``sentinelPassword``: auth for sentinel nodes.
+        - ``sentinel_username`` / ``sentinelUsername``: auth user for sentinel nodes.
+        - ``sentinel_kwargs``: advanced pass-through forwarded to ``Sentinel``.
+        - All remaining options (``password``, ``username``, ``db``,
+          ``socket_timeout`` …) are forwarded as connection_kwargs to the
+          master/slave Redis client.
+        """
+        opts = dict(opts)
+        sentinels_raw = opts.pop('sentinels')
+        sentinels = []
+        for entry in sentinels_raw:
+            if isinstance(entry, dict):
+                sentinels.append((entry['host'], entry.get('port', 26379)))
+            else:
+                sentinels.append(tuple(entry))
+
+        service_name = opts.pop('name', None)
+        if not service_name:
+            raise ValueError(
+                "Sentinel configuration requires a 'name' option identifying the master service."
+            )
+
+        role = opts.pop('role', 'master')
+        if role not in ('master', 'slave'):
+            raise ValueError(
+                f"Invalid sentinel role {role!r}; expected 'master' or 'slave'."
+            )
+
+        sentinel_kwargs = dict(opts.pop('sentinel_kwargs', None) or {})
+        sentinel_password = opts.pop('sentinel_password', None)
+        if sentinel_password is None:
+            sentinel_password = opts.pop('sentinelPassword', None)
+        else:
+            opts.pop('sentinelPassword', None)
+        if sentinel_password is not None:
+            sentinel_kwargs.setdefault('password', sentinel_password)
+
+        sentinel_username = opts.pop('sentinel_username', None)
+        if sentinel_username is None:
+            sentinel_username = opts.pop('sentinelUsername', None)
+        else:
+            opts.pop('sentinelUsername', None)
+        if sentinel_username is not None:
+            sentinel_kwargs.setdefault('username', sentinel_username)
+
+        # single_connection_client is incompatible with a SentinelConnectionPool
+        # that resolves the master dynamically; drop it if a caller set it.
+        opts.pop('single_connection_client', None)
+
+        connection_kwargs = {
+            'decode_responses': True,
+            'retry': retry,
+            'retry_on_error': retry_errors,
+            **opts,
+        }
+
+        self.sentinel = Sentinel(
+            sentinels,
+            sentinel_kwargs=sentinel_kwargs or None,
+            **connection_kwargs,
+        )
+
+        if role == 'slave':
+            return self.sentinel.slave_for(service_name)
+        return self.sentinel.master_for(service_name)
 
     def loadCommands(self) -> None:
         """
@@ -125,7 +212,17 @@ class RedisConnection:
         """
         Close the connection
         """
-        return await self.conn.aclose()
+        try:
+            return await self.conn.aclose()
+        finally:
+            if self.sentinel is not None:
+                # The Sentinel manager owns separate Redis clients pointing at
+                # each sentinel node; close them so we don't leak sockets.
+                for sentinel_client in self.sentinel.sentinels:
+                    try:
+                        await sentinel_client.aclose()
+                    except Exception:
+                        pass
 
     async def getRedisVersion(self) -> Optional[str]:
         if self.version is not None:
